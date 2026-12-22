@@ -1,4 +1,5 @@
-import * as cheerio from "cheerio";
+
+import pdf from "pdf-parse";
 
 const BASE = "https://quiniela.loteriadelaciudad.gob.ar/";
 const TURNOS = [
@@ -14,117 +15,126 @@ const clean = s => (s || "").replace(/\s+/g, " ").trim();
 async function getHtml(url) {
   const response = await fetch(url, {
     headers: {
-      "user-agent": "Mozilla/5.0 (compatible; QUANTUM-LAB/3.0)",
-      "accept": "text/html,application/xhtml+xml,*/*"
+      "user-agent": "Mozilla/5.0 QUANTUM-LAB",
+      "accept": "text/html,*/*"
     },
     signal: AbortSignal.timeout(15000)
   });
 
   if (!response.ok) {
-    throw new Error(`LOTBA respondió HTTP ${response.status}`);
+    throw new Error(`Error HTTP ${response.status}`);
   }
 
-  return await response.text();
+  return response.text();
 }
 
-function extractIds(home) {
-  const $ = cheerio.load(home);
+function extractIds(html) {
   const found = [];
 
-  $("option, a, [data-sorteo]").each((_, el) => {
-    const label = clean($(el).text());
-    const value = clean(
-      $(el).attr("value") ||
-      $(el).attr("href") ||
-      $(el).attr("data-sorteo")
-    );
+  for (const match of html.matchAll(
+    /(?:sorteo=|Sorteo\s*(?:N[º°.]?\s*)?)(\d{4,})/gi
+  )) {
+    const id = Number(match[1]);
 
-    const matches = [
-      ...label.matchAll(/Sorteo\s*(?:N[º°.]?\s*)?(\d{4,})/gi),
-      ...value.matchAll(/(?:sorteo=|^)(\d{4,})/gi)
-    ];
-
-    for (const match of matches) {
-      const id = Number(match[1]);
-
-      if (id > 1000 && !found.some(x => x.id === id)) {
-        const turn = TURNOS.find(t =>
-          label.toUpperCase().includes(t)
-        ) || null;
-
-        found.push({ id, turn, label });
-      }
-    }
-  });
-
-  if (!found.length) {
-    for (const match of home.matchAll(
-      /(?:sorteo=|Sorteo\s*(?:N[º°.]?\s*)?)(\d{4,})/gi
-    )) {
-      const id = Number(match[1]);
-
-      if (id > 1000 && !found.some(x => x.id === id)) {
-        found.push({ id, turn: null, label: "" });
-      }
+    if (id > 1000 && !found.some(x => x.id === id)) {
+      found.push({ id });
     }
   }
 
   return found.sort((a, b) => b.id - a.id).slice(0, 60);
 }
 
-export function parseCity(html, meta) {
-  const $ = cheerio.load(html);
-  const body = clean($("body").text());
+function parsePdfText(text, meta) {
+  const normalized = clean(text);
 
-  // Extraer exclusivamente el bloque de CIUDAD.
-  const cityMatch = body.match(
-    /CIUDAD\s+DE\s+BS\s+AS([\s\S]*?)LETRAS\s*:/i
+  const heading = normalized.match(
+    /SORTEO\s*N[°ºo.]?\s*(\d+)\s*[—–-]\s*(\d{2}\/\d{2}\/\d{4})/i
   );
 
-  if (!cityMatch) return null;
-
-  // LOTBA publica cada resultado como seis cifras:
-  // dos cifras de posición + cuatro cifras del número.
-  // Ejemplo: 012675 = posición 01, número 2675.
-  const pairs = [
-    ...cityMatch[1].matchAll(/\b(\d{2})\s*(\d{4})\b/g)
-  ].map(match => ({
-    position: Number(match[1]),
-    value: match[2]
-  }));
-
-  // Validar que existan exactamente 20 posiciones consecutivas.
-  if (
-    pairs.length !== 20 ||
-    pairs.some((p, i) =>
-      p.position !== i + 1 ||
-      !/^\d{4}$/.test(p.value)
-    )
-  ) {
-    return null;
+  if (!heading) {
+    throw new Error("No se encontró el encabezado del PDF.");
   }
 
-  // Identificar fecha, número de sorteo y turno.
-  const heading = body.match(
-    /ÚLTIMO\s+SORTEO\s+(\d{2}\/\d{2}\/\d{4})\s*Sorteo\s*N[°ºo.]?\s*(\d+)\s*[·-]\s*(PREVIA|PRIMERA|MATUTINA|VESPERTINA|NOCTURNA)/i
+  const id = Number(heading[1]);
+  const date = heading[2];
+
+  if (id !== Number(meta.id)) {
+    throw new Error("El número de sorteo del PDF no coincide.");
+  }
+
+  const turn = TURNOS.find(t =>
+    normalized.toUpperCase().includes(t)
   );
 
-  if (!heading) return null;
+  if (!turn) {
+    throw new Error("No se pudo identificar el turno.");
+  }
 
-  const date = heading[1];
-  const resultId = Number(heading[2]);
-  const turn = heading[3].toUpperCase();
+  // Cada fila del PDF contiene:
+  // posición + Ciudad + Córdoba + Santa Fe + Entre Ríos + Mendoza
+  // La primera cifra de cuatro dígitos corresponde a Ciudad.
 
-  if (resultId !== Number(meta.id)) return null;
+  const rowRegex =
+    /(?:^|\s)(1[0-9]|20|[1-9])\s+(\d{4})\s+(\d{4})\s+(\d{4})\s+(\d{4})\s+(\d{4})\s+(\d{4})(?!\d)/g;
+
+  const rows = [];
+
+  for (const match of text.matchAll(rowRegex)) {
+    rows.push({
+      position: Number(match[1]),
+      value: match[2]
+    });
+  }
+
+  if (
+    rows.length !== 20 ||
+    rows.some((row, index) =>
+      row.position !== index + 1 ||
+      !/^\d{4}$/.test(row.value)
+    )
+  ) {
+    throw new Error(
+      `El PDF no pasó la validación de 20 posiciones. Filas encontradas: ${rows.length}.`
+    );
+  }
 
   return {
-    id: resultId,
-    turn,
+    id,
     date,
-    values: pairs.map(p => p.value),
-    source: `${BASE}index.php?sorteo=${resultId}`,
-    title: clean($("title").text())
+    turn,
+    values: rows.map(row => row.value),
+    source: `${BASE}export/export_pdf.php?sorteo=${id}`
   };
+}
+
+async function getDraw(meta) {
+  const pdfUrl =
+    `${BASE}export/export_pdf.php?sorteo=${meta.id}`;
+
+  const response = await fetch(pdfUrl, {
+    headers: {
+      "user-agent": "Mozilla/5.0 QUANTUM-LAB",
+      "accept": "application/pdf,*/*"
+    },
+    signal: AbortSignal.timeout(20000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`PDF respondió HTTP ${response.status}`);
+  }
+
+  const buffer = Buffer.from(await response.arrayBuffer());
+
+  if (
+    buffer.length < 100 ||
+    buffer.subarray(0, 5).toString() !== "%PDF-"
+  ) {
+    throw new Error("LOTBA no devolvió un PDF válido.");
+  }
+
+  const parsedPdf = await pdf(buffer);
+
+  return parsePdfText(parsedPdf.text, meta);
 }
 
 export default async (req) => {
@@ -140,40 +150,24 @@ export default async (req) => {
     const ids = extractIds(home);
 
     if (!ids.length) {
-      return Response.json({
-        ok: false,
-        error: "No se pudieron identificar sorteos en la página oficial.",
-        count: 0,
-        draws: [],
-        source: BASE
-      }, { status: 502 });
+      throw new Error(
+        "No se encontraron números de sorteos en LOTBA."
+      );
     }
 
+    const selected = ids.slice(0, limit);
     const draws = [];
     const errors = [];
-    const selected = ids.slice(0, limit);
 
-    // Consultar en grupos pequeños para evitar sobrecargar LOTBA.
     for (let i = 0; i < selected.length; i += 5) {
       const batch = selected.slice(i, i + 5);
 
-      const settled = await Promise.all(
+      const results = await Promise.all(
         batch.map(async meta => {
           try {
-            const html = await getHtml(
-              `${BASE}index.php?sorteo=${meta.id}`
-            );
-
-            const parsed = parseCity(html, meta);
-
-            return parsed
-              ? { parsed }
-              : {
-                  error: {
-                    id: meta.id,
-                    reason: "No se pudo validar el bloque CIUDAD con sus 20 resultados."
-                  }
-                };
+            return {
+              draw: await getDraw(meta)
+            };
           } catch (error) {
             return {
               error: {
@@ -185,11 +179,11 @@ export default async (req) => {
         })
       );
 
-      for (const item of settled) {
-        if (item.parsed) {
-          draws.push(item.parsed);
+      for (const result of results) {
+        if (result.draw) {
+          draws.push(result.draw);
         } else {
-          errors.push(item.error);
+          errors.push(result.error);
         }
       }
     }
@@ -199,14 +193,15 @@ export default async (req) => {
     return Response.json({
       ok: draws.length > 0,
       source: BASE,
+      method: "PDF oficial LOTBA",
       retrievedAt: new Date().toISOString(),
       discovered: ids.length,
       attempted: selected.length,
       count: draws.length,
       turns: TURNOS,
       draws,
-      errors: errors.slice(0, 12),
-      note: "Los resultados se consultan directamente a LOTBA y no se guarda un historial propio."
+      errors: errors.slice(0, 15),
+      note: "Consulta directa de extractos oficiales. No se guarda historial propio."
     }, {
       headers: {
         "cache-control": "no-store"
@@ -223,3 +218,4 @@ export default async (req) => {
     }, { status: 502 });
   }
 };
+
