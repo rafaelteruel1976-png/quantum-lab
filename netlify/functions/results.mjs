@@ -96,8 +96,8 @@ function parsePdfText(text, meta) {
       !/^\d{4}$/.test(row.value)
     )
   ) {
-    throw new Error(
-      `El PDF no pasó la validación de 20 posiciones. Filas encontradas: ${rows.length}.`
+throw new Error(
+  `Filas: ${rows.length}. TEXTO EXTRAÍDO: ${clean(text).slice(0, 1200)}`
     );
   }
 
