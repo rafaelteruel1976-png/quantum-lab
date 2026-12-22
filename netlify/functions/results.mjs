@@ -2,111 +2,220 @@ import * as cheerio from "cheerio";
 
 const BASE = "https://quiniela.loteriadelaciudad.gob.ar/";
 const TURNOS = ["PREVIA", "PRIMERA", "MATUTINA", "VESPERTINA", "NOCTURNA"];
-const clean = s => (s || "").replace(/\s+/g, " ").trim();
+
+const clean = value =>
+  (value || "").replace(/\s+/g, " ").trim();
 
 async function getHtml(url) {
-  const r = await fetch(url, {
-    headers: { "user-agent": "QUANTUM-LAB/2.0 (historical statistical research)", "accept": "text/html,*/*" },
-    signal: AbortSignal.timeout(8000)
+  const response = await fetch(url, {
+    headers: {
+      "user-agent": "Mozilla/5.0 (compatible; QUANTUM-LAB/3.0)",
+      "accept": "text/html,application/xhtml+xml,*/*"
+    },
+    signal: AbortSignal.timeout(15000)
   });
-  if (!r.ok) throw new Error(`LOTBA respondió HTTP ${r.status}`);
-  return await r.text();
+
+  if (!response.ok) {
+    throw new Error(`LOTBA respondió HTTP ${response.status}`);
+  }
+
+  return await response.text();
 }
 
-function extractIds(home) {
-  const $ = cheerio.load(home);
+function extractIds(html) {
+  const $ = cheerio.load(html);
   const found = [];
-  $("option").each((_, el) => {
-    const label = clean($(el).text());
-    const value = clean($(el).attr("value"));
-    const match = label.match(/Sorteo\s*(?:N[º°.]?\s*)?(\d+)/i) || value.match(/(\d{4,})/);
-    if (match) {
-      const id = Number(match[1]);
-      const turn = TURNOS.find(t => label.toUpperCase().includes(t)) || null;
-      if (id > 1000 && !found.some(x => x.id === id)) found.push({ id, turn, label });
+
+  $("option, a, [data-sorteo]").each((_, element) => {
+    const item = $(element);
+    const text = clean(item.text());
+    const value = clean(
+      item.attr("value") ||
+      item.attr("href") ||
+      item.attr("data-sorteo")
+    );
+
+    const match =
+      text.match(/Sorteo\s*(?:N[º°.]?\s*)?(\d+)/i) ||
+      value.match(/(?:sorteo=|^)(\d{4,})/i);
+
+    if (!match) return;
+
+    const id = Number(match[1]);
+    const turn = TURNOS.find(t =>
+      text.toUpperCase().includes(t)
+    ) || null;
+
+    if (id > 1000 && !found.some(x => x.id === id)) {
+      found.push({ id, turn, label: text });
     }
   });
-  // Fallback: links or inline text containing "sorteo=NNNNN"
+
   if (!found.length) {
-    for (const m of home.matchAll(/(?:sorteo=|Sorteo\s*(?:N[º°.]?\s*)?)(\d{4,})/gi)) {
-      const id = Number(m[1]);
-      if (id > 1000 && !found.some(x => x.id === id)) found.push({ id, turn: null, label: "" });
+    for (const match of html.matchAll(
+      /(?:sorteo=|Sorteo\s*(?:N[º°.]?\s*)?)(\d{4,})/gi
+    )) {
+      const id = Number(match[1]);
+
+      if (id > 1000 && !found.some(x => x.id === id)) {
+        found.push({ id, turn: null, label: "" });
+      }
     }
   }
+
   return found.slice(0, 60);
 }
 
-export function parseCity(html, meta) {
+function parseCity(html, meta) {
   const $ = cheerio.load(html);
+
+  // Primero intentamos localizar la sección de Ciudad
+  // en el texto visible del documento.
   const body = clean($("body").text());
 
-  // El extracto oficial presenta los datos en bloques de texto, no necesariamente
-  // en una tabla HTML. Se aísla exclusivamente el bloque CIUDAD DE BS AS.
-  const cityMatch = body.match(/CIUDAD\s+DE\s+BS\s+AS([\s\S]*?)LETRAS\s*:/i);
-  if (!cityMatch) return null;
+  const cityStart = body.search(
+    /CIUDAD\s+(?:DE\s+)?BS\.?\s*AS/i
+  );
 
-  const pairs = [...cityMatch[1].matchAll(/\b(\d{2})\s+(\d{4})\b/g)]
-    .map(m => ({ position: Number(m[1]), value: m[2] }));
+  if (cityStart < 0) return null;
 
-  // Exigimos las 20 posiciones, en orden y con cuatro cifras.
-  if (pairs.length !== 20 ||
-      pairs.some((p, i) => p.position !== i + 1 || !/^\d{4}$/.test(p.value))) {
-    return null;
+  const afterCity = body.slice(cityStart);
+
+  // La sección de Ciudad termina antes de la siguiente
+  // jurisdicción o del bloque de letras.
+  const nextSection = afterCity.search(
+    /\b(?:PROVINCIA|SANTA\s+FE|CÓRDOBA|CORDOBA|ENTRE\s+RÍOS|MENDOZA|LETRAS)\b/i
+  );
+
+  const cityText = nextSection > 0
+    ? afterCity.slice(0, nextSection)
+    : afterCity.slice(0, 1200);
+
+  // Reconocemos pares posición/resultado, aunque haya
+  // espacios o saltos de línea entre ellos.
+  const pairs = [
+    ...cityText.matchAll(
+      /(?:^|\s)(0[1-9]|1\d|20)\s+(\d{4})(?=\s|$)/g
+    )
+  ].map(match => ({
+    position: Number(match[1]),
+    value: match[2]
+  }));
+
+  if (pairs.length !== 20) return null;
+
+  for (let i = 0; i < 20; i++) {
+    if (pairs[i].position !== i + 1) return null;
   }
 
-  // La fecha y el turno se toman del encabezado del extracto, no del menú
-  // desplegable que contiene otros sorteos y podría contaminar la lectura.
-  const heading = body.match(/ÚLTIMO\s+SORTEO\s+(\d{2}\/\d{2}\/\d{4})\s*Sorteo\s*N[°ºo.]?\s*(\d+)\s*[·-]\s*(PREVIA|PRIMERA|MATUTINA|VESPERTINA|NOCTURNA)/i);
-  if (!heading) return null;
+  const heading = body.match(
+    /Sorteo\s*N[°ºo.]?\s*(\d+)\s*[·\-–]\s*(PREVIA|PRIMERA|MATUTINA|VESPERTINA|NOCTURNA)/i
+  );
 
-  const date = heading[1];
-  const resultId = Number(heading[2]);
-  const turn = heading[3].toUpperCase();
+  const dateMatch = body.match(
+    /\b(\d{2}\/\d{2}\/\d{4})\b/
+  );
 
-  // No aceptamos una página equivocada o un resultado que no corresponda al ID pedido.
+  if (!heading || !dateMatch) return null;
+
+  const resultId = Number(heading[1]);
+  const turn = heading[2].toUpperCase();
+
   if (resultId !== Number(meta.id)) return null;
 
   return {
     id: resultId,
     turn,
-    date,
-    values: pairs.map(p => p.value),
+    date: dateMatch[1],
+    values: pairs.map(pair => pair.value),
     source: `${BASE}index.php?sorteo=${resultId}`,
     title: clean($("title").text())
   };
 }
 
-export default async (req) => {
-  const url = new URL(req.url);
-  const limit = Math.min(40, Math.max(5, Number(url.searchParams.get("limit") || 20)));
+export default async request => {
+  const url = new URL(request.url);
+
+  const limit = Math.min(
+    40,
+    Math.max(5, Number(url.searchParams.get("limit") || 20))
+  );
+
   try {
     const home = await getHtml(BASE);
     const ids = extractIds(home);
+
     if (!ids.length) {
-      return Response.json({ ok:false, error:"No pude identificar sorteos en la página oficial. La estructura de LOTBA puede haber cambiado.", count:0, draws:[], source:BASE }, { status:502 });
+      return Response.json({
+        ok: false,
+        error: "No se identificaron sorteos en LOTBA.",
+        count: 0,
+        draws: []
+      }, { status: 502 });
     }
+
     const draws = [];
     const errors = [];
-    // Latest records only. Bounded to avoid exhausting the function execution window.
     const selected = ids.slice(0, limit);
-    for (let i = 0; i < selected.length; i += 10) {
-      const batch = selected.slice(i, i + 10);
-      const settled = await Promise.all(batch.map(async meta => {
-        try {
-          const html = await getHtml(`${BASE}index.php?sorteo=${meta.id}`);
-          const parsed = parseCity(html, meta);
-          return parsed ? { parsed } : { error:{ id:meta.id, reason:"La página no devolvió una tabla CIUDAD con 20 números reconocibles." } };
-        } catch (e) { return { error:{ id:meta.id, reason:e.message } }; }
-      }));
-      for (const item of settled) { if (item.parsed) draws.push(item.parsed); else errors.push(item.error); }
+
+    for (let i = 0; i < selected.length; i += 5) {
+      const batch = selected.slice(i, i + 5);
+
+      const results = await Promise.all(
+        batch.map(async meta => {
+          try {
+            const html = await getHtml(
+              `${BASE}index.php?sorteo=${meta.id}`
+            );
+
+            const parsed = parseCity(html, meta);
+
+            return parsed
+              ? { parsed }
+              : {
+                  error: {
+                    id: meta.id,
+                    reason: "No se pudieron validar los 20 números de Ciudad."
+                  }
+                };
+          } catch (error) {
+            return {
+              error: {
+                id: meta.id,
+                reason: error.message
+              }
+            };
+          }
+        })
+      );
+
+      for (const result of results) {
+        if (result.parsed) draws.push(result.parsed);
+        else errors.push(result.error);
+      }
     }
+
     return Response.json({
-      ok: draws.length > 0, source: BASE, retrievedAt: new Date().toISOString(),
-      discovered: ids.length, attempted: Math.min(ids.length,limit), count:draws.length,
-      turns:TURNOS, draws, errors:errors.slice(0,12),
-      note:"Solo se conserva la respuesta en memoria durante esta consulta. No se guarda historial propio."
-    }, { headers: { "cache-control":"no-store" } });
-  } catch (e) {
-    return Response.json({ ok:false, error:e.message, source:BASE, count:0, draws:[] }, { status:502 });
+      ok: draws.length > 0,
+      source: BASE,
+      retrievedAt: new Date().toISOString(),
+      discovered: ids.length,
+      attempted: selected.length,
+      count: draws.length,
+      turns: TURNOS,
+      draws,
+      errors: errors.slice(0, 12),
+      note: "Datos consultados en tiempo real. Sin historial propio."
+    }, {
+      headers: { "cache-control": "no-store" }
+    });
+
+  } catch (error) {
+    return Response.json({
+      ok: false,
+      error: error.message,
+      count: 0,
+      draws: []
+    }, { status: 502 });
   }
 };
