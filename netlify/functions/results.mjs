@@ -1,10 +1,15 @@
 import * as cheerio from "cheerio";
 
 const BASE = "https://quiniela.loteriadelaciudad.gob.ar/";
-const TURNOS = ["PREVIA", "PRIMERA", "MATUTINA", "VESPERTINA", "NOCTURNA"];
+const TURNOS = [
+  "PREVIA",
+  "PRIMERA",
+  "MATUTINA",
+  "VESPERTINA",
+  "NOCTURNA"
+];
 
-const clean = value =>
-  (value || "").replace(/\s+/g, " ").trim();
+const clean = s => (s || "").replace(/\s+/g, " ").trim();
 
 async function getHtml(url) {
   const response = await fetch(url, {
@@ -22,37 +27,38 @@ async function getHtml(url) {
   return await response.text();
 }
 
-function extractIds(html) {
-  const $ = cheerio.load(html);
+function extractIds(home) {
+  const $ = cheerio.load(home);
   const found = [];
 
-  $("option, a, [data-sorteo]").each((_, element) => {
-    const item = $(element);
-    const text = clean(item.text());
+  $("option, a, [data-sorteo]").each((_, el) => {
+    const label = clean($(el).text());
     const value = clean(
-      item.attr("value") ||
-      item.attr("href") ||
-      item.attr("data-sorteo")
+      $(el).attr("value") ||
+      $(el).attr("href") ||
+      $(el).attr("data-sorteo")
     );
 
-    const match =
-      text.match(/Sorteo\s*(?:N[º°.]?\s*)?(\d+)/i) ||
-      value.match(/(?:sorteo=|^)(\d{4,})/i);
+    const matches = [
+      ...label.matchAll(/Sorteo\s*(?:N[º°.]?\s*)?(\d{4,})/gi),
+      ...value.matchAll(/(?:sorteo=|^)(\d{4,})/gi)
+    ];
 
-    if (!match) return;
+    for (const match of matches) {
+      const id = Number(match[1]);
 
-    const id = Number(match[1]);
-    const turn = TURNOS.find(t =>
-      text.toUpperCase().includes(t)
-    ) || null;
+      if (id > 1000 && !found.some(x => x.id === id)) {
+        const turn = TURNOS.find(t =>
+          label.toUpperCase().includes(t)
+        ) || null;
 
-    if (id > 1000 && !found.some(x => x.id === id)) {
-      found.push({ id, turn, label: text });
+        found.push({ id, turn, label });
+      }
     }
   });
 
   if (!found.length) {
-    for (const match of html.matchAll(
+    for (const match of home.matchAll(
       /(?:sorteo=|Sorteo\s*(?:N[º°.]?\s*)?)(\d{4,})/gi
     )) {
       const id = Number(match[1]);
@@ -63,78 +69,66 @@ function extractIds(html) {
     }
   }
 
-  return found.slice(0, 60);
+  return found.sort((a, b) => b.id - a.id).slice(0, 60);
 }
 
-function parseCity(html, meta) {
+export function parseCity(html, meta) {
   const $ = cheerio.load(html);
-
-  // Primero intentamos localizar la sección de Ciudad
-  // en el texto visible del documento.
   const body = clean($("body").text());
 
-  const cityStart = body.search(
-    /CIUDAD\s+(?:DE\s+)?BS\.?\s*AS/i
+  // Extraer exclusivamente el bloque de CIUDAD.
+  const cityMatch = body.match(
+    /CIUDAD\s+DE\s+BS\s+AS([\s\S]*?)LETRAS\s*:/i
   );
 
-  if (cityStart < 0) return null;
+  if (!cityMatch) return null;
 
-  const afterCity = body.slice(cityStart);
-
-  // La sección de Ciudad termina antes de la siguiente
-  // jurisdicción o del bloque de letras.
-  const nextSection = afterCity.search(
-    /\b(?:PROVINCIA|SANTA\s+FE|CÓRDOBA|CORDOBA|ENTRE\s+RÍOS|MENDOZA|LETRAS)\b/i
-  );
-
-  const cityText = nextSection > 0
-    ? afterCity.slice(0, nextSection)
-    : afterCity.slice(0, 1200);
-
-  // Reconocemos pares posición/resultado, aunque haya
-  // espacios o saltos de línea entre ellos.
+  // LOTBA publica cada resultado como seis cifras:
+  // dos cifras de posición + cuatro cifras del número.
+  // Ejemplo: 012675 = posición 01, número 2675.
   const pairs = [
-    ...cityText.matchAll(
-      /(?:^|\s)(0[1-9]|1\d|20)\s+(\d{4})(?=\s|$)/g
-    )
+    ...cityMatch[1].matchAll(/\b(\d{2})\s*(\d{4})\b/g)
   ].map(match => ({
     position: Number(match[1]),
     value: match[2]
   }));
 
-  if (pairs.length !== 20) return null;
-
-  for (let i = 0; i < 20; i++) {
-    if (pairs[i].position !== i + 1) return null;
+  // Validar que existan exactamente 20 posiciones consecutivas.
+  if (
+    pairs.length !== 20 ||
+    pairs.some((p, i) =>
+      p.position !== i + 1 ||
+      !/^\d{4}$/.test(p.value)
+    )
+  ) {
+    return null;
   }
 
+  // Identificar fecha, número de sorteo y turno.
   const heading = body.match(
-    /Sorteo\s*N[°ºo.]?\s*(\d+)\s*[·\-–]\s*(PREVIA|PRIMERA|MATUTINA|VESPERTINA|NOCTURNA)/i
+    /ÚLTIMO\s+SORTEO\s+(\d{2}\/\d{2}\/\d{4})\s*Sorteo\s*N[°ºo.]?\s*(\d+)\s*[·-]\s*(PREVIA|PRIMERA|MATUTINA|VESPERTINA|NOCTURNA)/i
   );
 
-  const dateMatch = body.match(
-    /\b(\d{2}\/\d{2}\/\d{4})\b/
-  );
+  if (!heading) return null;
 
-  if (!heading || !dateMatch) return null;
-
-  const resultId = Number(heading[1]);
-  const turn = heading[2].toUpperCase();
+  const date = heading[1];
+  const resultId = Number(heading[2]);
+  const turn = heading[3].toUpperCase();
 
   if (resultId !== Number(meta.id)) return null;
 
   return {
     id: resultId,
     turn,
-    date: dateMatch[1],
-    values: pairs.map(pair => pair.value),
+    date,
+    values: pairs.map(p => p.value),
     source: `${BASE}index.php?sorteo=${resultId}`,
     title: clean($("title").text())
   };
 }
 
-export default async request => {
-  const url = new URL(request.url);
+export default async (req) => {
+  const url = new URL(req.url);
 
   const limit = Math.min(
     40,
@@ -148,9 +142,10 @@ export default async request => {
     if (!ids.length) {
       return Response.json({
         ok: false,
-        error: "No se identificaron sorteos en LOTBA.",
+        error: "No se pudieron identificar sorteos en la página oficial.",
         count: 0,
-        draws: []
+        draws: [],
+        source: BASE
       }, { status: 502 });
     }
 
@@ -158,10 +153,11 @@ export default async request => {
     const errors = [];
     const selected = ids.slice(0, limit);
 
+    // Consultar en grupos pequeños para evitar sobrecargar LOTBA.
     for (let i = 0; i < selected.length; i += 5) {
       const batch = selected.slice(i, i + 5);
 
-      const results = await Promise.all(
+      const settled = await Promise.all(
         batch.map(async meta => {
           try {
             const html = await getHtml(
@@ -175,7 +171,7 @@ export default async request => {
               : {
                   error: {
                     id: meta.id,
-                    reason: "No se pudieron validar los 20 números de Ciudad."
+                    reason: "No se pudo validar el bloque CIUDAD con sus 20 resultados."
                   }
                 };
           } catch (error) {
@@ -189,11 +185,16 @@ export default async request => {
         })
       );
 
-      for (const result of results) {
-        if (result.parsed) draws.push(result.parsed);
-        else errors.push(result.error);
+      for (const item of settled) {
+        if (item.parsed) {
+          draws.push(item.parsed);
+        } else {
+          errors.push(item.error);
+        }
       }
     }
+
+    draws.sort((a, b) => b.id - a.id);
 
     return Response.json({
       ok: draws.length > 0,
@@ -205,15 +206,18 @@ export default async request => {
       turns: TURNOS,
       draws,
       errors: errors.slice(0, 12),
-      note: "Datos consultados en tiempo real. Sin historial propio."
+      note: "Los resultados se consultan directamente a LOTBA y no se guarda un historial propio."
     }, {
-      headers: { "cache-control": "no-store" }
+      headers: {
+        "cache-control": "no-store"
+      }
     });
 
   } catch (error) {
     return Response.json({
       ok: false,
       error: error.message,
+      source: BASE,
       count: 0,
       draws: []
     }, { status: 502 });
