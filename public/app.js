@@ -216,146 +216,118 @@ function entropy(c) {
     : 0;
 }
 
-// === MOTOR HÍBRIDO ===
-// Combina:
-//   A) Transiciones de server.zip (qué dígito suele seguir al de referencia)
-//   B) Score frecuencia + recencia del Quantum Lab anterior
-//   C) Beam search del motor anterior para rankear y elegir 6 cuaternos
-
+// === MOTOR SELECTIVO ORIGINAL (recuperado de server.zip / script.js) ===
+// getSuggestedDigits: frecuencia de dígitos, ordena por frecuencia desc y dígito asc.
 function getSuggestedDigits(digitsArray, count) {
-  if (!digitsArray || digitsArray.length === 0) return [];
+  if (!digitsArray || digitsArray.length === 0) {
+    return [];
+  }
   const frequencyMap = new Map();
   digitsArray.forEach(digit => {
     frequencyMap.set(digit, (frequencyMap.get(digit) || 0) + 1);
   });
-  return Array.from(frequencyMap.entries())
-    .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] - b[0]))
-    .map(e => e[0])
-    .slice(0, count);
+  const sortedDigitsByFrequency = Array.from(frequencyMap.entries())
+    .sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0] - b[0];
+    })
+    .map(entry => entry[0]);
+  return sortedDigitsByFrequency.slice(0, count);
 }
 
-// Devuelve { digits: number[], usedTransition: boolean, transitionCount: number }
-function getTransitionInfo(baseNumbers, segmentIndex) {
-  let following = null;
-  let transitionCount = 0;
+// getPredictedDigits: intenta análisis de transición sobre el dígito de referencia
+// (el del número más reciente en la posición). Si hay >=5 transiciones fiables,
+// usa las frecuencias de los dígitos que siguieron a ese dígito. Si no, cae a
+// frecuencia global de la posición.
+function getPredictedDigits(baseNumbers, segmentIndex, numDigitsToPredict) {
+  let allSegmentDigitsForAnalysis;
 
   if (baseNumbers.length >= 2) {
-    const refDigit = parseInt(baseNumbers[0][segmentIndex], 10);
-    if (!isNaN(refDigit)) {
-      following = [];
+    const referenceNumberForPrediction = baseNumbers[0];
+    const referenceDigit = parseInt(referenceNumberForPrediction[segmentIndex], 10);
+
+    if (!isNaN(referenceDigit)) {
+      const followingSegmentDigits = [];
       for (let i = 1; i < baseNumbers.length; i++) {
-        const hist = parseInt(baseNumbers[i][segmentIndex], 10);
-        const foll = parseInt(baseNumbers[i - 1][segmentIndex], 10);
-        if (!isNaN(hist) && !isNaN(foll) && hist === refDigit) {
-          following.push(foll);
+        const historicalNumDigit = parseInt(baseNumbers[i][segmentIndex], 10);
+        const chronologicallyFollowingDigit = parseInt(baseNumbers[i - 1][segmentIndex], 10);
+        if (!isNaN(historicalNumDigit) && !isNaN(chronologicallyFollowingDigit) &&
+            historicalNumDigit === referenceDigit) {
+          followingSegmentDigits.push(chronologicallyFollowingDigit);
         }
       }
-      transitionCount = following.length;
-      if (transitionCount < 5) following = null; // umbral de fiabilidad del original
+
+      const MIN_TRANSITIONS_FOR_RELIABILITY = 5;
+      if (followingSegmentDigits.length >= MIN_TRANSITIONS_FOR_RELIABILITY) {
+        allSegmentDigitsForAnalysis = followingSegmentDigits;
+      }
     }
   }
-  return { following, transitionCount, usedTransition: !!following };
+
+  if (!allSegmentDigitsForAnalysis) {
+    allSegmentDigitsForAnalysis = baseNumbers
+      .map(numStr => parseInt(numStr[segmentIndex], 10))
+      .filter(digit => !isNaN(digit));
+  }
+
+  if (!allSegmentDigitsForAnalysis || allSegmentDigitsForAnalysis.length === 0) {
+    return [];
+  }
+
+  return getSuggestedDigits(allSegmentDigitsForAnalysis, numDigitsToPredict);
 }
 
 function analyze(draws) {
-  // Flatten: draws ya ordenados más reciente primero.
-  const baseNumbers = draws.flatMap(d =>
-    d.values.map(v => String(v).padStart(4, '0'))
-  );
+  // Flatten: draws ya están ordenados más reciente primero.
+  // Cada draw aporta sus 20 valores en el orden original de posiciones.
+  const baseNumbers = draws.flatMap(d => d.values.map(v => String(v).padStart(4, '0')));
 
+  // Conteos globales por posición (para el panel de frecuencias y entropía).
   const digits = [0, 1, 2, 3].map(p =>
     baseNumbers.map(v => Number(v[p]))
   );
 
   const counts = digits.map(a =>
-    Array.from({ length: 10 }, (_, i) => a.filter(x => x === i).length)
+    Array.from({ length: 10 }, (_, i) =>
+      a.filter(x => x === i).length
+    )
   );
 
-  // --- Score base del motor anterior (frecuencia + recencia) ---
-  const baseScores = counts.map((c, p) => {
-    const recent = digits[p].slice(0, Math.max(1, Math.floor(digits[p].length * 0.25)));
-    const rc = Array(10).fill(0);
-    recent.forEach(x => rc[x]++);
-    const max = Math.max(...c, 1);
-    const rmax = Math.max(...rc, 1);
-    return c.map((v, i) =>
-      0.62 * ((v + 1) / (max + 1)) +
-      0.28 * ((rc[i] + 1) / (rmax + 1)) +
-      0.1 / 10
-    );
-  });
+  // Predicción por posición exactamente como en el motor original (cuaterno):
+  // Millar → 1 dígito, Centenas → 2, Decenas → 3, Unidades → 3.
+  const millares = getPredictedDigits(baseNumbers, 0, 1);
+  const centenas = getPredictedDigits(baseNumbers, 1, 2);
+  const decenas  = getPredictedDigits(baseNumbers, 2, 3);
+  const unidades = getPredictedDigits(baseNumbers, 3, 3);
 
-  // --- Refuerzo por transiciones (server) ---
-  // Si la transición es fiable, los dígitos que más siguieron al de referencia
-  // reciben un bonus proporcional a su frecuencia dentro de esas transiciones.
-  const transitionMeta = [];
-  const hybridScores = baseScores.map((scores, p) => {
-    const info = getTransitionInfo(baseNumbers, p);
-    transitionMeta.push(info);
-
-    if (!info.usedTransition) return [...scores];
-
-    const freq = new Map();
-    info.following.forEach(d => freq.set(d, (freq.get(d) || 0) + 1));
-    const maxF = Math.max(...freq.values(), 1);
-
-    return scores.map((s, digit) => {
-      const t = freq.get(digit) || 0;
-      // Bonus: hasta +0.35 si es el más frecuente en las transiciones.
-      const bonus = 0.35 * (t / maxF);
-      return s + bonus;
-    });
-  });
-
-  // --- Beam search (igual que el motor anterior) sobre scores híbridos ---
-  let beam = [{ s: '', score: 0 }];
-
-  for (let p = 0; p < 4; p++) {
-    const ranked = hybridScores[p]
-      .map((v, i) => ({ d: String(i), v }))
-      .sort((a, b) => b.v - a.v);
-
-    beam = beam
-      .flatMap(b =>
-        ranked.slice(0, 6).map(x => ({
-          s: b.s + x.d,
-          score: b.score + x.v
-        }))
-      )
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 60);
+  // Generar todas las combinaciones cartesianas (hasta 1×2×3×3 = 18).
+  const combinations = [];
+  for (const m of (millares.length ? millares : ['0'])) {
+    for (const c of (centenas.length ? centenas : ['0'])) {
+      for (const d of (decenas.length ? decenas : ['0'])) {
+        for (const u of (unidades.length ? unidades : ['0'])) {
+          combinations.push(`${m}${c}${d}${u}`);
+        }
+      }
+    }
   }
 
-  const unique = [];
-  for (const x of beam) {
-    if (!unique.includes(x.s)) unique.push(x.s);
-    if (unique.length === 6) break;
-  }
+  // Orden numérico ascendente (mismo criterio de presentación del original).
+  const sorted = [...new Set(combinations)].sort((a, b) => Number(a) - Number(b));
 
-  // Dígitos top por posición (para diagnóstico)
-  const topDigits = hybridScores.map(scores =>
-    scores
-      .map((v, i) => ({ d: i, v }))
-      .sort((a, b) => b.v - a.v)
-      .slice(0, 3)
-      .map(x => x.d)
-  );
+  // Quantum Lab muestra exactamente seis cuaternos.
+  const unique = sorted.slice(0, 6);
 
+  // Si por falta de datos hay menos de 6, rellenar con ceros no es correcto;
+  // se devuelven los disponibles.
   return {
     numbers: unique,
     counts,
     entropy: counts.reduce((s, c) => s + entropy(c), 0) / 4,
     draws: draws.length,
     values: baseNumbers.length,
-    predictedDigits: {
-      millares: topDigits[0],
-      centenas: topDigits[1],
-      decenas: topDigits[2],
-      unidades: topDigits[3]
-    },
-    transitionUsed: transitionMeta.map(t => t.usedTransition),
-    transitionCounts: transitionMeta.map(t => t.transitionCount),
-    totalCombinations: beam.length
+    predictedDigits: { millares, centenas, decenas, unidades },
+    totalCombinations: sorted.length
   };
 }
 
@@ -415,13 +387,6 @@ function render() {
   }).join('');
 
   const pd = a.predictedDigits || {};
-  const tu = a.transitionUsed || [false, false, false, false];
-  const tc = a.transitionCounts || [0, 0, 0, 0];
-  const posNames = ['Millar', 'Centena', 'Decena', 'Unidad'];
-  const transLine = posNames
-    .map((n, i) => `${n}: ${tu[i] ? `transición (${tc[i]})` : `frec+recencia`} → [${(pd[['millares','centenas','decenas','unidades'][i]]||[]).join(',')}]`)
-    .join(' · ');
-
   $('diagnostics').innerHTML = `
     <p><b>${a.draws}</b> sorteos incluidos.</p>
     <p><b>${a.values.toLocaleString('es-AR')}</b> números de cuatro cifras procesados.</p>
@@ -429,8 +394,12 @@ function render() {
       <b>${a.entropy.toFixed(3)} bits</b>
       (máximo teórico: 3,322).
     </p>
-    <p>Motor híbrido: frecuencia + recencia (Quantum Lab) reforzado con transiciones (server) cuando hay ≥5 casos. Beam search → 6 cuaternos rankeados.</p>
-    <p>${transLine}</p>
+    <p>Motor: selectivo original (transición + frecuencia por posición).
+       Millar: [${(pd.millares||[]).join(',')}] ·
+       Centena: [${(pd.centenas||[]).join(',')}] ·
+       Decena: [${(pd.decenas||[]).join(',')}] ·
+       Unidad: [${(pd.unidades||[]).join(',')}].
+       Combinaciones generadas: ${a.totalCombinations || 0} → se muestran las 6 primeras ordenadas.</p>
     <p>Resultados exploratorios. No hay evidencia de capacidad predictiva frente al azar hasta completar backtesting.</p>
   `;
 }
