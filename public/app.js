@@ -1,10 +1,11 @@
+
 const $ = id => document.getElementById(id);
 
 let rawDraws = [];
 let busy = false;
 
 const DAYS = 365;
-const TURN_ORDER = { PREVIA: 1, PRIMERA: 2, MATUTINA: 3, VESPERTINA: 4, NOCTURNA: 5 };
+const TURN_NAMES = ['PREVIA', 'PRIMERA', 'MATUTINA', 'VESPERTINA', 'NOCTURNA'];
 
 function setStatus(s) {
   $('status').textContent = s;
@@ -58,370 +59,304 @@ function validDraw(d) {
   return d.values.every(v => /^\d{4}$/.test(String(v).padStart(4, '0')));
 }
 
-function sortDrawsDesc(list) {
-  return [...list].sort((a, b) =>
-    String(b.date).localeCompare(String(a.date)) ||
-    (TURN_ORDER[b.turn] || 0) - (TURN_ORDER[a.turn] || 0) ||
-    Number(b.id || 0) - Number(a.id || 0)
-  );
-}
-
-
-function checksumDraws(draws) {
-  const sorted = sortDrawsDesc(draws);
-  const str = JSON.stringify(sorted.map(d => [d.date, d.turn, d.values]));
-  let h = 0x811c9dc5;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return (h >>> 0).toString(16).padStart(8, '0');
-}
-
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return function() {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function seededRandomSix(rng) {
-  const s = new Set();
-  while (s.size < 6) {
-    s.add(String(Math.floor(rng() * 10000)).padStart(4, '0'));
-  }
-  return [...s];
-}
-
-function applyLoadedDraws(draws, meta = {}) {
-  const unique = new Map();
-  for (const d of draws) {
-    if (!validDraw(d)) continue;
-    const norm = {
-      ...d,
-      values: d.values.map(v => String(v).padStart(4, '0'))
-    };
-    const key = `${norm.date}|${norm.turn}`;
-    unique.set(key, norm);
-  }
-  rawDraws = sortDrawsDesc([...unique.values()]);
-  const hash = meta.checksum || checksumDraws(rawDraws);
-
-  $('nDraws').textContent = rawDraws.length.toLocaleString('es-AR');
-  $('nValues').textContent = (rawDraws.length * 20).toLocaleString('es-AR');
-  $('updated').textContent = meta.asOf || new Date().toLocaleTimeString('es-AR', {
-    hour: '2-digit',
-    minute: '2-digit'
-  });
-  $('coverage').textContent =
-    [...new Set(rawDraws.map(x => x.turn))].length + '/5';
-
-  $('integrity').textContent =
-    `Snapshot canónico · Corte: ${meta.asOf || 'local'} · Checksum: ${hash} · ` +
-    `Sorteos válidos: ${rawDraws.length}. ` +
-    `Mismo checksum = mismos resultados en cualquier dispositivo.`;
-}
-
 async function loadHistory() {
   if (busy) return;
 
   busy = true;
   $('history').disabled = true;
   $('generate').disabled = true;
-  $('backtest').disabled = true;
 
   rawDraws = [];
-  $('progressBar').style.width = '20%';
-  setStatus('Descargando snapshot canónico del servidor…');
+  $('progressBar').style.width = '0%';
+
+  setStatus('Iniciando consulta del histórico oficial de LOTBA…');
+
+  const today = new Date();
+  const dates = [];
+
+  for (let i = 0; i < DAYS; i++) {
+    const d = new Date(today);
+    d.setDate(today.getDate() - i);
+
+    // Los domingos no tienen sorteos.
+    if (d.getDay() !== 0) {
+      dates.push(dateISO(d));
+    }
+  }
+
+  let done = 0;
+  let errors = 0;
+  let invalid = 0;
+
+  const concurrency = 3;
 
   try {
-    const r = await fetch(`/.netlify/functions/snapshot?days=${DAYS}`, { cache: 'no-store' });
-    if (!r.ok) {
-      throw new Error(`Snapshot HTTP ${r.status}`);
-    }
-    const data = await r.json();
-    if (!data || data.ok === false || !Array.isArray(data.draws)) {
-      throw new Error(data?.error || 'Snapshot inválido');
+    for (let i = 0; i < dates.length; i += concurrency) {
+      const batch = dates.slice(i, i + concurrency);
+
+      // Un día fallido ya no interrumpe los otros.
+      const results = await Promise.allSettled(
+        batch.map(date => fetchDay(date))
+      );
+
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          errors++;
+          continue;
+        }
+
+        const data = result.value;
+
+        if (!Array.isArray(data.draws)) {
+          invalid++;
+          continue;
+        }
+
+        for (const draw of data.draws) {
+          if (validDraw(draw)) {
+            rawDraws.push({
+              ...draw,
+              values: draw.values.map(v => String(v).padStart(4, '0'))
+            });
+          } else {
+            invalid++;
+          }
+        }
+      }
+
+      done += batch.length;
+
+      $('progressBar').style.width =
+        `${Math.round(done / dates.length * 100)}%`;
+
+      setStatus(
+        `Consultando histórico LOTBA: ${done} de ${dates.length} fechas · ${rawDraws.length} sorteos recuperados.`
+      );
     }
 
-    $('progressBar').style.width = '100%';
-    applyLoadedDraws(data.draws, { asOf: data.asOf, checksum: data.checksum });
-    setStatus(
-      `Snapshot cargado (${data.asOf}): ${rawDraws.length} sorteos · Hash ${data.checksum}.`
+    // Eliminar duplicados.
+    const unique = new Map();
+
+    for (const d of rawDraws) {
+      const key = `${d.date}|${d.id}|${d.turn}`;
+      unique.set(key, d);
+    }
+
+    rawDraws = [...unique.values()];
+
+    rawDraws.sort((a, b) =>
+      String(b.date).localeCompare(String(a.date)) ||
+      Number(b.id || 0) - Number(a.id || 0)
     );
+
+    $('nDraws').textContent =
+      rawDraws.length.toLocaleString('es-AR');
+
+    $('nValues').textContent =
+      (rawDraws.length * 20).toLocaleString('es-AR');
+
+    $('updated').textContent =
+      new Date().toLocaleTimeString('es-AR', {
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+
+    $('coverage').textContent =
+      [...new Set(rawDraws.map(x => x.turn))].length + '/5';
+
+    $('integrity').textContent =
+      `Fuente: extractos diarios oficiales LOTBA. ` +
+      `Fechas consultadas: ${done}. ` +
+      `Sorteos válidos: ${rawDraws.length}. ` +
+      `Fechas con error: ${errors}. ` +
+      `Registros inválidos: ${invalid}. ` +
+      `Solo se incorporan sorteos con 20 números de cuatro cifras.`;
+
+    setStatus(
+      `Consulta terminada: ${rawDraws.length} sorteos oficiales recuperados.`
+    );
+
     render();
+
   } catch (e) {
-    setStatus(`Error al cargar snapshot canónico: ${e.message}`);
+    setStatus(`Error durante la consulta: ${e.message}`);
     render();
+
   } finally {
     busy = false;
     $('history').disabled = false;
     $('generate').disabled = false;
-    $('backtest').disabled = false;
   }
 }
 
 function getSelected() {
   const turn = $('turn').value;
-  const windowVal = $('window').value;
+  const window = $('window').value;
 
-  const d = sortDrawsDesc(
-    rawDraws.filter(x => turn === 'ALL' || x.turn === turn)
+  let d = rawDraws.filter(x =>
+    turn === 'ALL' || x.turn === turn
   );
 
-  return windowVal === 'all' ? d : d.slice(0, Number(windowVal));
+  d.sort((a, b) =>
+    String(b.date).localeCompare(String(a.date)) ||
+    Number(b.id || 0) - Number(a.id || 0)
+  );
+
+  return window === 'all'
+    ? d
+    : d.slice(0, Number(window));
 }
 
 function entropy(c) {
   const n = c.reduce((a, b) => a + b, 0);
+
   return n
-    ? -c.reduce((s, v) => (v ? s + (v / n) * Math.log2(v / n) : s), 0)
+    ? -c.reduce((s, v) =>
+        v ? s + (v / n) * Math.log2(v / n) : s, 0)
     : 0;
 }
 
-// === MOTOR v2: EXCLUSIÓN POR FECHA REAL + Z-SCORE MULTI-VENTANA + DIVERSIDAD ===
-// 1. Toma las cabezas del ÚLTIMO DÍA REAL (por campo `date`) en lugar de un slice fijo.
-// 2. Cuenta cuántas veces repitió cada dígito ese día y aplica penalización gradual
-//    (modo "soft") o exclusión estricta (modo "hard").
-// 3. Normaliza las frecuencias de 20, 50, 100 y el período completo como Z-score
-//    frente al 10% teórico (p = 0.1), suavizando la varianza de ventanas cortas.
-// 4. Selecciona los 6 cuaternos maximizando la diversidad de ambos y ternos.
-function buildExclusionEngineV2(draws, options = {}) {
-  const {
-    mode = 'soft',
-    weights = { w20: 0.25, w50: 0.30, w100: 0.25, wAll: 0.20 },
-    topPerPos = 4,
-    targetCount = 6
-  } = options;
+// === MOTOR HÍBRIDO ===
+// Combina:
+//   A) Transiciones de server.zip (qué dígito suele seguir al de referencia)
+//   B) Score frecuencia + recencia del Quantum Lab anterior
+//   C) Beam search del motor anterior para rankear y elegir 6 cuaternos
 
-  const digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
-  const cabezas = draws.map(d => ({
-    date: d.date,
-    num: String(d.values[0]).padStart(4, '0')
-  }));
-
-  const latestDate = cabezas.length ? cabezas[0].date : null;
-  const lastDayHeads = latestDate
-    ? cabezas.filter(c => c.date === latestDate)
-    : [];
-
-  const zScoreIn = (n, pos) => {
-    const slice = n === 'all' ? cabezas : cabezas.slice(0, Math.min(n, cabezas.length));
-    const total = slice.length;
-    if (total === 0) return Object.fromEntries(digits.map(k => [k, 0]));
-    const counts = Object.fromEntries(digits.map(k => [k, 0]));
-    for (const item of slice) {
-      const ch = item.num[pos];
-      if (counts[ch] !== undefined) counts[ch]++;
-    }
-    const expected = total * 0.1;
-    const std = Math.sqrt(total * 0.1 * 0.9) || 1;
-    return Object.fromEntries(
-      digits.map(k => [k, (counts[k] - expected) / std])
-    );
-  };
-
-  const positions = [0, 1, 2, 3].map(pos => {
-    const dayCount = Object.fromEntries(digits.map(k => [k, 0]));
-    for (const item of lastDayHeads) {
-      dayCount[item.num[pos]]++;
-    }
-
-    const z20 = zScoreIn(20, pos);
-    const z50 = zScoreIn(50, pos);
-    const z100 = zScoreIn(100, pos);
-    const zAll = zScoreIn('all', pos);
-
-    const ranked = digits
-      .map(digit => {
-        const hitsToday = dayCount[digit];
-        const excluded = hitsToday > 0;
-        const zCombined =
-          z20[digit] * weights.w20 +
-          z50[digit] * weights.w50 +
-          z100[digit] * weights.w100 +
-          zAll[digit] * weights.wAll;
-
-        const penalty = mode === 'hard'
-          ? (excluded ? 100 + hitsToday * 10 : 0)
-          : hitsToday * 1.65;
-
-        // Menor score = más frío y con menor repetición reciente
-        const score = zCombined + penalty;
-        return { digit, excluded, hitsToday, zCombined, score };
-      })
-      .sort((a, b) => a.score - b.score || Number(a.digit) - Number(b.digit));
-
-    const freeCandidates = ranked.filter(x => !x.excluded).map(x => x.digit);
-    const fallbackUsed = mode === 'hard' && freeCandidates.length === 0;
-    const candidates = mode === 'hard' && !fallbackUsed
-      ? freeCandidates
-      : ranked.map(x => x.digit);
-
-    return {
-      excluded: ranked.filter(x => x.excluded).map(x => x.digit).sort(),
-      candidates,
-      ranked,
-      fallbackUsed,
-      scoreMap: Object.fromEntries(ranked.map(x => [x.digit, x.score]))
-    };
+function getSuggestedDigits(digitsArray, count) {
+  if (!digitsArray || digitsArray.length === 0) return [];
+  const frequencyMap = new Map();
+  digitsArray.forEach(digit => {
+    frequencyMap.set(digit, (frequencyMap.get(digit) || 0) + 1);
   });
+  return Array.from(frequencyMap.entries())
+    .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] - b[0]))
+    .map(e => e[0])
+    .slice(0, count);
+}
 
-  // Generar pool de combinaciones ordenadas por score total (suma de las 4 posiciones)
-  const pools = positions.map(p => p.candidates.slice(0, topPerPos));
-  const rawCombos = [];
+// Devuelve { digits: number[], usedTransition: boolean, transitionCount: number }
+function getTransitionInfo(baseNumbers, segmentIndex) {
+  let following = null;
+  let transitionCount = 0;
 
-  for (const m of (pools[0].length ? pools[0] : ['0'])) {
-    for (const c of (pools[1].length ? pools[1] : ['0'])) {
-      for (const d of (pools[2].length ? pools[2] : ['0'])) {
-        for (const u of (pools[3].length ? pools[3] : ['0'])) {
-          const num = `${m}${c}${d}${u}`;
-          const totalScore =
-            positions[0].scoreMap[m] +
-            positions[1].scoreMap[c] +
-            positions[2].scoreMap[d] +
-            positions[3].scoreMap[u];
-          rawCombos.push({ num, totalScore });
+  if (baseNumbers.length >= 2) {
+    const refDigit = parseInt(baseNumbers[0][segmentIndex], 10);
+    if (!isNaN(refDigit)) {
+      following = [];
+      for (let i = 1; i < baseNumbers.length; i++) {
+        const hist = parseInt(baseNumbers[i][segmentIndex], 10);
+        const foll = parseInt(baseNumbers[i - 1][segmentIndex], 10);
+        if (!isNaN(hist) && !isNaN(foll) && hist === refDigit) {
+          following.push(foll);
         }
       }
+      transitionCount = following.length;
+      if (transitionCount < 5) following = null; // umbral de fiabilidad del original
     }
   }
-
-  rawCombos.sort((a, b) => a.totalScore - b.totalScore || Number(a.num) - Number(b.num));
-
-  // Selección voraz con diversidad de ambos y ternos
-  const selected = [];
-  const usedAmbos = new Set();
-  const usedTernos = new Set();
-  const usedNums = new Set();
-
-  // Pasada 1: priorizar terno y ambo inéditos
-  for (const item of rawCombos) {
-    if (selected.length >= targetCount) break;
-    const ambo = item.num.slice(-2);
-    const terno = item.num.slice(-3);
-    if (!usedNums.has(item.num) && !usedAmbos.has(ambo) && !usedTernos.has(terno)) {
-      selected.push(item.num);
-      usedNums.add(item.num);
-      usedAmbos.add(ambo);
-      usedTernos.add(terno);
-    }
-  }
-
-  // Pasada 2: si faltan, aceptar ambo inédito
-  for (const item of rawCombos) {
-    if (selected.length >= targetCount) break;
-    const ambo = item.num.slice(-2);
-    if (!usedNums.has(item.num) && !usedAmbos.has(ambo)) {
-      selected.push(item.num);
-      usedNums.add(item.num);
-      usedAmbos.add(ambo);
-    }
-  }
-
-  // Pasada 3: completar por score
-  for (const item of rawCombos) {
-    if (selected.length >= targetCount) break;
-    if (!usedNums.has(item.num)) {
-      selected.push(item.num);
-      usedNums.add(item.num);
-    }
-  }
-
-  return {
-    positions,
-    numbers: selected,
-    totalCombinations: rawCombos.length,
-    latestDate,
-    lastDayCount: lastDayHeads.length,
-    mode,
-    weights
-  };
+  return { following, transitionCount, usedTransition: !!following };
 }
 
 function analyze(draws) {
-  const baseNumbers = draws.flatMap(d => d.values.map(v => String(v).padStart(4, '0')));
-  const digits = [0, 1, 2, 3].map(p => baseNumbers.map(v => Number(v[p])));
+  // Flatten: draws ya ordenados más reciente primero.
+  const baseNumbers = draws.flatMap(d =>
+    d.values.map(v => String(v).padStart(4, '0'))
+  );
+
+  const digits = [0, 1, 2, 3].map(p =>
+    baseNumbers.map(v => Number(v[p]))
+  );
+
   const counts = digits.map(a =>
     Array.from({ length: 10 }, (_, i) => a.filter(x => x === i).length)
   );
 
-  const mode = $('exclMode') ? $('exclMode').value : 'soft';
-  const engine = buildExclusionEngineV2(draws, {
-    mode,
-    weights: { w20: 0.25, w50: 0.30, w100: 0.25, wAll: 0.20 },
-    topPerPos: 4,
-    targetCount: 6
+  // --- Score base del motor anterior (frecuencia + recencia) ---
+  const baseScores = counts.map((c, p) => {
+    const recent = digits[p].slice(0, Math.max(1, Math.floor(digits[p].length * 0.25)));
+    const rc = Array(10).fill(0);
+    recent.forEach(x => rc[x]++);
+    const max = Math.max(...c, 1);
+    const rmax = Math.max(...rc, 1);
+    return c.map((v, i) =>
+      0.62 * ((v + 1) / (max + 1)) +
+      0.28 * ((rc[i] + 1) / (rmax + 1)) +
+      0.1 / 10
+    );
   });
 
+  // --- Refuerzo por transiciones (server) ---
+  // Si la transición es fiable, los dígitos que más siguieron al de referencia
+  // reciben un bonus proporcional a su frecuencia dentro de esas transiciones.
+  const transitionMeta = [];
+  const hybridScores = baseScores.map((scores, p) => {
+    const info = getTransitionInfo(baseNumbers, p);
+    transitionMeta.push(info);
+
+    if (!info.usedTransition) return [...scores];
+
+    const freq = new Map();
+    info.following.forEach(d => freq.set(d, (freq.get(d) || 0) + 1));
+    const maxF = Math.max(...freq.values(), 1);
+
+    return scores.map((s, digit) => {
+      const t = freq.get(digit) || 0;
+      // Bonus: hasta +0.35 si es el más frecuente en las transiciones.
+      const bonus = 0.35 * (t / maxF);
+      return s + bonus;
+    });
+  });
+
+  // --- Beam search (igual que el motor anterior) sobre scores híbridos ---
+  let beam = [{ s: '', score: 0 }];
+
+  for (let p = 0; p < 4; p++) {
+    const ranked = hybridScores[p]
+      .map((v, i) => ({ d: String(i), v }))
+      .sort((a, b) => b.v - a.v);
+
+    beam = beam
+      .flatMap(b =>
+        ranked.slice(0, 6).map(x => ({
+          s: b.s + x.d,
+          score: b.score + x.v
+        }))
+      )
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 60);
+  }
+
+  const unique = [];
+  for (const x of beam) {
+    if (!unique.includes(x.s)) unique.push(x.s);
+    if (unique.length === 6) break;
+  }
+
+  // Dígitos top por posición (para diagnóstico)
+  const topDigits = hybridScores.map(scores =>
+    scores
+      .map((v, i) => ({ d: i, v }))
+      .sort((a, b) => b.v - a.v)
+      .slice(0, 3)
+      .map(x => x.d)
+  );
+
   return {
-    numbers: engine.numbers,
+    numbers: unique,
     counts,
     entropy: counts.reduce((s, c) => s + entropy(c), 0) / 4,
     draws: draws.length,
     values: baseNumbers.length,
-    positions: engine.positions,
-    latestDate: engine.latestDate,
-    lastDayCount: engine.lastDayCount,
-    totalCombinations: engine.totalCombinations,
-    mode: engine.mode
+    predictedDigits: {
+      millares: topDigits[0],
+      centenas: topDigits[1],
+      decenas: topDigits[2],
+      unidades: topDigits[3]
+    },
+    transitionUsed: transitionMeta.map(t => t.usedTransition),
+    transitionCounts: transitionMeta.map(t => t.transitionCount),
+    totalCombinations: beam.length
   };
-}
-
-function countHits(predictedList, actualValues) {
-  let h4 = 0, h3 = 0, h2 = 0;
-  const actual4 = new Set(actualValues);
-  const actual3 = new Set(actualValues.map(v => v.slice(-3)));
-  const actual2 = new Set(actualValues.map(v => v.slice(-2)));
-
-  for (const p of predictedList) {
-    if (actual4.has(p)) h4++;
-    if (actual3.has(p.slice(-3))) h3++;
-    if (actual2.has(p.slice(-2))) h2++;
-  }
-  return { h4, h3, h2 };
-}
-
-function randomSix(seed = 20261225) {
-  return seededRandomSix(mulberry32(seed));
-}
-
-function runBacktest() {
-  const draws = getSelected();
-  const box = $('backtestBox');
-  if (draws.length < 30) {
-    box.innerHTML = '<p class="muted">Necesitás al menos 30 sorteos en la selección actual para correr el backtest walk-forward.</p>';
-    return;
-  }
-
-  const mode = $('exclMode') ? $('exclMode').value : 'soft';
-  const testCount = Math.min(60, draws.length - 20);
-  const modelHits = { h4: 0, h3: 0, h2: 0 };
-  const randHits = { h4: 0, h3: 0, h2: 0 };
-
-  // draws[0] es el más reciente; evaluamos draws[0..testCount-1] usando solo draws[i+1..]
-  for (let i = 0; i < testCount; i++) {
-    const target = draws[i];
-    const history = draws.slice(i + 1);
-    const pred = buildExclusionEngineV2(history, { mode, topPerPos: 4, targetCount: 6 }).numbers;
-    const rnd = seededRandomSix(mulberry32(Number(String(target.date).replace(/-/g, '')) * 100 + i));
-
-    const m = countHits(pred, target.values);
-    const r = countHits(rnd, target.values);
-    modelHits.h4 += m.h4; modelHits.h3 += m.h3; modelHits.h2 += m.h2;
-    randHits.h4 += r.h4; randHits.h3 += r.h3; randHits.h2 += r.h2;
-  }
-
-  box.innerHTML = `
-    <p>Evaluados <b>${testCount}</b> sorteos fuera de muestra (walk-forward estricto, modo <b>${mode === 'hard' ? 'estricto' : 'gradual'}</b>).</p>
-    <p><b>Motor v2 (6 cuaternos):</b> 4 cifras: <b>${modelHits.h4}</b> · 3 cifras (terno): <b>${modelHits.h3}</b> · 2 cifras (ambo): <b>${modelHits.h2}</b></p>
-    <p><b>Azar uniforme (6 cuaternos):</b> 4 cifras: <b>${randHits.h4}</b> · 3 cifras (terno): <b>${randHits.h3}</b> · 2 cifras (ambo): <b>${randHits.h2}</b></p>
-    <p class="muted">Cada sorteo se comparó contra las 20 posiciones reales del extracto usando solo información previa a ese sorteo.</p>
-  `;
 }
 
 function render() {
@@ -430,6 +365,7 @@ function render() {
   if (!draws.length) {
     $('numbers').innerHTML =
       '<div class="empty">Todavía no hay datos para esta selección.</div>';
+
     $('ternos').textContent = '—';
     $('ambos').textContent = '—';
     $('positions').innerHTML = '';
@@ -446,17 +382,23 @@ function render() {
     </div>`
   ).join('');
 
-  $('ternos').textContent = [...new Set(a.numbers.map(n => n.slice(-3)))].join(' · ');
-  $('ambos').textContent = [...new Set(a.numbers.map(n => n.slice(-2)))].join(' · ');
+  $('ternos').textContent =
+    a.numbers.map(n => n.slice(-3)).join(' · ');
+
+  $('ambos').textContent =
+    a.numbers.map(n => n.slice(-2)).join(' · ');
 
   const names = ['MILLAR', 'CENTENA', 'DECENA', 'UNIDAD'];
 
   $('positions').innerHTML = a.counts.map((c, i) => {
     const max = Math.max(...c, 1);
-    const posInfo = a.positions[i];
-    const free = posInfo ? posInfo.candidates.slice(0, 3).join(' · ') : '—';
-    const excl = posInfo && posInfo.excluded.length ? posInfo.excluded.join(', ') : 'ninguno';
-    const bestZ = posInfo ? posInfo.ranked[0].zCombined.toFixed(2) : '0.00';
+
+    const rank = c
+      .map((v, d) => ({ v, d }))
+      .sort((x, y) => y.v - x.v)
+      .slice(0, 3)
+      .map(x => x.d)
+      .join(' · ');
 
     return `
       <div class="position-row">
@@ -465,36 +407,35 @@ function render() {
           <div class="bar">
             <i style="width:${Math.max(...c) / max * 100}%"></i>
           </div>
-          <small class="muted">Top fríos: ${free} (Z=${bestZ}) · Salidos último día: ${excl}</small>
+          <small class="muted">Más frecuentes: ${rank}</small>
         </div>
         <b>${max}</b>
       </div>
     `;
   }).join('');
 
-  const fallbackAny = a.positions.some(p => p.fallbackUsed);
+  const pd = a.predictedDigits || {};
+  const tu = a.transitionUsed || [false, false, false, false];
+  const tc = a.transitionCounts || [0, 0, 0, 0];
+  const posNames = ['Millar', 'Centena', 'Decena', 'Unidad'];
+  const transLine = posNames
+    .map((n, i) => `${n}: ${tu[i] ? `transición (${tc[i]})` : `frec+recencia`} → [${(pd[['millares','centenas','decenas','unidades'][i]]||[]).join(',')}]`)
+    .join(' · ');
+
   $('diagnostics').innerHTML = `
-    <p><b>${a.draws}</b> sorteos incluidos · Última fecha detectada: <b>${a.latestDate || '—'}</b> (${a.lastDayCount} cabezas).</p>
+    <p><b>${a.draws}</b> sorteos incluidos.</p>
     <p><b>${a.values.toLocaleString('es-AR')}</b> números de cuatro cifras procesados.</p>
-    <p>Entropía posicional media: <b>${a.entropy.toFixed(3)} bits</b> (máximo teórico: 3,322).</p>
-    <p>Motor v2: <b>${a.mode === 'hard' ? 'Exclusión estricta' : 'Penalización gradual'} por fecha real + Z-score multi-ventana + diversidad</b>.</p>
-    <p>Salidos el último día:
-       M:[${a.positions[0].excluded.join(',')}] ·
-       C:[${a.positions[1].excluded.join(',')}] ·
-       D:[${a.positions[2].excluded.join(',')}] ·
-       U:[${a.positions[3].excluded.join(',')}].</p>
-    <p>Priorizados:
-       M:[${a.positions[0].candidates.slice(0, 3).join(',')}] ·
-       C:[${a.positions[1].candidates.slice(0, 3).join(',')}] ·
-       D:[${a.positions[2].candidates.slice(0, 3).join(',')}] ·
-       U:[${a.positions[3].candidates.slice(0, 3).join(',')}].
-       ${fallbackAny ? ' <em>(Se activó fallback en al menos una posición.)</em>' : ''}</p>
-    <p>Combinaciones evaluadas: <b>${a.totalCombinations}</b> → 6 seleccionadas priorizando ambos/ternos distintos.</p>
+    <p>Entropía posicional media:
+      <b>${a.entropy.toFixed(3)} bits</b>
+      (máximo teórico: 3,322).
+    </p>
+    <p>Motor híbrido: frecuencia + recencia (Quantum Lab) reforzado con transiciones (server) cuando hay ≥5 casos. Beam search → 6 cuaternos rankeados.</p>
+    <p>${transLine}</p>
+    <p>Resultados exploratorios. No hay evidencia de capacidad predictiva frente al azar hasta completar backtesting.</p>
   `;
 }
 
 $('history').addEventListener('click', loadHistory);
-$('backtest').addEventListener('click', runBacktest);
 
 $('generate').addEventListener('click', () => {
   if (!rawDraws.length) {
@@ -506,31 +447,3 @@ $('generate').addEventListener('click', () => {
 
 $('turn').addEventListener('change', render);
 $('window').addEventListener('change', render);
-$('exclMode').addEventListener('change', render);
-
-$('exportJson')?.addEventListener('click', () => {
-  if (!rawDraws.length) return;
-  const payload = {
-    asOf: rawDraws[0]?.date || '',
-    checksum: checksumDraws(rawDraws),
-    count: rawDraws.length,
-    draws: rawDraws
-  };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `quantum-snapshot-${payload.asOf || 'data'}.json`;
-  a.click();
-});
-
-$('importJson')?.addEventListener('change', async (ev) => {
-  const file = ev.target.files?.[0];
-  if (!file) return;
-  const text = await file.text();
-  const parsed = JSON.parse(text);
-  const draws = Array.isArray(parsed) ? parsed : parsed.draws;
-  if (!Array.isArray(draws)) return;
-  applyLoadedDraws(draws, { asOf: parsed.asOf, checksum: parsed.checksum });
-  setStatus(`JSON importado: ${rawDraws.length} sorteos · Hash ${checksumDraws(rawDraws)}.`);
-  render();
-});
