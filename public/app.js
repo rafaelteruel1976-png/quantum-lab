@@ -66,6 +66,66 @@ function sortDrawsDesc(list) {
   );
 }
 
+
+function checksumDraws(draws) {
+  const sorted = sortDrawsDesc(draws);
+  const str = JSON.stringify(sorted.map(d => [d.date, d.turn, d.values]));
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function seededRandomSix(rng) {
+  const s = new Set();
+  while (s.size < 6) {
+    s.add(String(Math.floor(rng() * 10000)).padStart(4, '0'));
+  }
+  return [...s];
+}
+
+function applyLoadedDraws(draws, meta = {}) {
+  const unique = new Map();
+  for (const d of draws) {
+    if (!validDraw(d)) continue;
+    const norm = {
+      ...d,
+      values: d.values.map(v => String(v).padStart(4, '0'))
+    };
+    const key = `${norm.date}|${norm.turn}`;
+    unique.set(key, norm);
+  }
+  rawDraws = sortDrawsDesc([...unique.values()]);
+  const hash = meta.checksum || checksumDraws(rawDraws);
+
+  $('nDraws').textContent = rawDraws.length.toLocaleString('es-AR');
+  $('nValues').textContent = (rawDraws.length * 20).toLocaleString('es-AR');
+  $('updated').textContent = meta.asOf || new Date().toLocaleTimeString('es-AR', {
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+  $('coverage').textContent =
+    [...new Set(rawDraws.map(x => x.turn))].length + '/5';
+
+  $('integrity').textContent =
+    `Snapshot canónico · Corte: ${meta.asOf || 'local'} · Checksum: ${hash} · ` +
+    `Sorteos válidos: ${rawDraws.length}. ` +
+    `Mismo checksum = mismos resultados en cualquier dispositivo.`;
+}
+
 async function loadHistory() {
   if (busy) return;
 
@@ -75,108 +135,28 @@ async function loadHistory() {
   $('backtest').disabled = true;
 
   rawDraws = [];
-  $('progressBar').style.width = '0%';
-
-  setStatus('Iniciando consulta del histórico oficial de LOTBA…');
-
-  const today = new Date();
-  const dates = [];
-
-  for (let i = 0; i < DAYS; i++) {
-    const d = new Date(today);
-    d.setDate(today.getDate() - i);
-
-    // Los domingos no tienen sorteos.
-    if (d.getDay() !== 0) {
-      dates.push(dateISO(d));
-    }
-  }
-
-  let done = 0;
-  let errors = 0;
-  let invalid = 0;
-
-  const concurrency = 3;
+  $('progressBar').style.width = '20%';
+  setStatus('Descargando snapshot canónico del servidor…');
 
   try {
-    for (let i = 0; i < dates.length; i += concurrency) {
-      const batch = dates.slice(i, i + concurrency);
-
-      const results = await Promise.allSettled(
-        batch.map(date => fetchDay(date))
-      );
-
-      for (const result of results) {
-        if (result.status === 'rejected') {
-          errors++;
-          continue;
-        }
-
-        const data = result.value;
-
-        if (!Array.isArray(data.draws)) {
-          invalid++;
-          continue;
-        }
-
-        for (const draw of data.draws) {
-          if (validDraw(draw)) {
-            rawDraws.push({
-              ...draw,
-              values: draw.values.map(v => String(v).padStart(4, '0'))
-            });
-          } else {
-            invalid++;
-          }
-        }
-      }
-
-      done += batch.length;
-
-      $('progressBar').style.width =
-        `${Math.round(done / dates.length * 100)}%`;
-
-      setStatus(
-        `Consultando histórico LOTBA: ${done} de ${dates.length} fechas · ${rawDraws.length} sorteos recuperados.`
-      );
+    const r = await fetch(`/.netlify/functions/snapshot?days=${DAYS}`, { cache: 'no-store' });
+    if (!r.ok) {
+      throw new Error(`Snapshot HTTP ${r.status}`);
+    }
+    const data = await r.json();
+    if (!data || data.ok === false || !Array.isArray(data.draws)) {
+      throw new Error(data?.error || 'Snapshot inválido');
     }
 
-    // Eliminar duplicados.
-    const unique = new Map();
-    for (const d of rawDraws) {
-      const key = `${d.date}|${d.id}|${d.turn}`;
-      unique.set(key, d);
-    }
-
-    rawDraws = sortDrawsDesc([...unique.values()]);
-
-    $('nDraws').textContent = rawDraws.length.toLocaleString('es-AR');
-    $('nValues').textContent = (rawDraws.length * 20).toLocaleString('es-AR');
-    $('updated').textContent = new Date().toLocaleTimeString('es-AR', {
-      hour: '2-digit',
-      minute: '2-digit'
-    });
-    $('coverage').textContent =
-      [...new Set(rawDraws.map(x => x.turn))].length + '/5';
-
-    $('integrity').textContent =
-      `Fuente: extractos diarios oficiales LOTBA. ` +
-      `Fechas consultadas: ${done}. ` +
-      `Sorteos válidos: ${rawDraws.length}. ` +
-      `Fechas con error: ${errors}. ` +
-      `Registros inválidos: ${invalid}. ` +
-      `Solo se incorporan sorteos con 20 números de cuatro cifras.`;
-
+    $('progressBar').style.width = '100%';
+    applyLoadedDraws(data.draws, { asOf: data.asOf, checksum: data.checksum });
     setStatus(
-      `Consulta terminada: ${rawDraws.length} sorteos oficiales recuperados.`
+      `Snapshot cargado (${data.asOf}): ${rawDraws.length} sorteos · Hash ${data.checksum}.`
     );
-
     render();
-
   } catch (e) {
-    setStatus(`Error durante la consulta: ${e.message}`);
+    setStatus(`Error al cargar snapshot canónico: ${e.message}`);
     render();
-
   } finally {
     busy = false;
     $('history').disabled = false;
@@ -406,12 +386,8 @@ function countHits(predictedList, actualValues) {
   return { h4, h3, h2 };
 }
 
-function randomSix() {
-  const s = new Set();
-  while (s.size < 6) {
-    s.add(String(Math.floor(Math.random() * 10000)).padStart(4, '0'));
-  }
-  return [...s];
+function randomSix(seed = 20261225) {
+  return seededRandomSix(mulberry32(seed));
 }
 
 function runBacktest() {
@@ -432,7 +408,7 @@ function runBacktest() {
     const target = draws[i];
     const history = draws.slice(i + 1);
     const pred = buildExclusionEngineV2(history, { mode, topPerPos: 4, targetCount: 6 }).numbers;
-    const rnd = randomSix();
+    const rnd = seededRandomSix(mulberry32(Number(String(target.date).replace(/-/g, '')) * 100 + i));
 
     const m = countHits(pred, target.values);
     const r = countHits(rnd, target.values);
@@ -531,3 +507,30 @@ $('generate').addEventListener('click', () => {
 $('turn').addEventListener('change', render);
 $('window').addEventListener('change', render);
 $('exclMode').addEventListener('change', render);
+
+$('exportJson')?.addEventListener('click', () => {
+  if (!rawDraws.length) return;
+  const payload = {
+    asOf: rawDraws[0]?.date || '',
+    checksum: checksumDraws(rawDraws),
+    count: rawDraws.length,
+    draws: rawDraws
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `quantum-snapshot-${payload.asOf || 'data'}.json`;
+  a.click();
+});
+
+$('importJson')?.addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  const text = await file.text();
+  const parsed = JSON.parse(text);
+  const draws = Array.isArray(parsed) ? parsed : parsed.draws;
+  if (!Array.isArray(draws)) return;
+  applyLoadedDraws(draws, { asOf: parsed.asOf, checksum: parsed.checksum });
+  setStatus(`JSON importado: ${rawDraws.length} sorteos · Hash ${checksumDraws(rawDraws)}.`);
+  render();
+});
