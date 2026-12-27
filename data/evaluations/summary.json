@@ -1,0 +1,11 @@
+{
+  "updatedAt": null,
+  "byPeriod": {
+    "last20": null,
+    "last50": null,
+    "last100": null,
+    "last6m": null,
+    "lastYear": null
+  },
+  "notes": "Métricas de frecuencia, repeticiones, distribución y rendimiento del motor vs azar. Sin afirmación de ventaja determinista."
+}

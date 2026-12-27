@@ -1,35 +1,58 @@
-# QUANTUM LAB
+# QUANTUM LAB v3.1 — Aprendizaje adaptativo con persistencia en GitHub
 
-Aplicación experimental para consultar y analizar resultados de la Quiniela de la Ciudad (LOTBA).
+Aplicación experimental para consultar, analizar y registrar predicciones de la Quiniela de la Ciudad (LOTBA).  
+**Sin bases de datos externas.** Todo el historial y el aprendizaje viven como archivos JSON versionados en este repositorio.
 
-## Publicación en Netlify
-- Build command: vacío
-- Publish directory: `public`
-- Functions directory: `netlify/functions` (configurado en netlify.toml)
-- Node 20 o superior recomendado.
+## Qué se preservó
+- Motor predictivo v2 (`buildExclusionEngineV2`): Z-score multi-ventana + exclusión por fecha real + diversidad de ambos/ternos.
+- Diseño visual completo (colores, tipografía, paneles, botones).
+- Funciones Netlify existentes de consulta (`snapshot`, `daily`, `results`).
 
-## Importante
-- La función intenta leer el listado público de LOTBA y luego cada sorteo por su identificador.
-- Solo acepta filas identificadas como CIUDAD con 20 valores de cuatro cifras.
-- La estructura HTML oficial puede cambiar; si eso ocurre, la app informa que no pudo recuperar los datos.
-- La versión inicial recupera hasta 40 sorteos recientes por consulta. No equivale todavía al histórico mensual completo.
-- El motor actual es una línea base exploratoria de frecuencia suavizada y recencia. No es un predictor validado ni demuestra ventaja sobre el azar.
-- No guarda historial propio ni pronósticos.
-- La Scheduled Function verifica la disponibilidad de la fuente; no persiste datos.
+## Qué se agregó
+- Carpeta `data/` con resultados, predicciones, parámetros de aprendizaje y evaluaciones.
+- GitHub Actions (`.github/workflows/daily-update.yml`) que consulta la fuente y hace commit de nuevos sorteos.
+- Funciones Netlify:
+  - `data.mjs` → lectura pública desde raw.githubusercontent
+  - `persist.mjs` → escritura controlada vía GitHub API (token solo en servidor)
+- UI: panel de aprendizaje, carga manual de resultados, panel de administración protegido.
 
+## Configuración mínima (Netlify)
 
-## Corrección de lectura LOTBA (v3)
+1. Publicá el repo en Netlify (publish: `public`, functions: `netlify/functions`).
+2. En **Site settings → Environment variables** agregá:
+   - `QUANTUM_GITHUB_TOKEN` → Personal Access Token de GitHub con permiso `repo` (o `contents:write`).
+   - `ADMIN_KEY` → clave secreta que vos elijas para el panel de administración.
+3. En GitHub → Settings → Actions → General: asegurate de que los workflows puedan hacer push (permissions: contents write ya está en el YAML).
 
-El lector ya no depende de que LOTBA presente los resultados en una tabla HTML.
-Aísla el bloque `CIUDAD DE BS AS`, exige las posiciones 01 a 20 en orden,
-conserva ceros iniciales y comprueba que el ID, la fecha y el turno pertenezcan
-al encabezado del extracto solicitado. Se agregó una prueba local con un
-extracto de ejemplo y un bloque de Provincia para comprobar que no se mezclen.
+## Estructura de datos (GitHub)
 
-**Límite importante:** esta prueba verifica el parser con una muestra que
-reproduce la estructura textual visible del extracto oficial; no sustituye una
-prueba de despliegue contra la respuesta HTTP real de LOTBA. El proyecto sigue
-siendo un prototipo: consulta una ventana limitada de sorteos recientes y el
-motor estadístico todavía no implementa toda la batería de análisis acordada.
-No publicar como versión final hasta probar la función en Netlify y ampliar
-la recuperación histórica.
+```
+data/
+  results/YYYY-MM.json      # sorteos oficiales (20 posiciones)
+  predictions/YYYY-MM.json  # predicciones con timestamp previo
+  learning/
+    params.json             # pesos actuales + métricas
+    history.json            # historial de ajustes
+  evaluations/
+    summary.json
+```
+
+## Uso diario
+1. «ANÁLISIS DE HISTORIAL» → carga snapshot (sigue usando la fuente actual).
+2. Generá los 6 cuaternos.
+3. «GUARDAR PREDICCIÓN ACTUAL» → registra la predicción **antes** del sorteo.
+4. Cuando salga el resultado, podés cargarlo manualmente (o esperar al Action diario).
+5. El panel de aprendizaje muestra pesos y contadores de evaluación.
+
+## Admin
+- **Reiniciar aprendizaje**: borra predicciones/evaluaciones/params. Conserva `data/results/`.
+- **Borrado total**: resetea aprendizaje. Los archivos de resultados se dejan por seguridad (borrarlos a mano desde GitHub si hace falta).
+
+## Limitaciones declaradas
+- No se afirmó ventaja predictiva sobre el azar.
+- La escritura a GitHub depende del token configurado; sin él las acciones de guardado fallan con mensaje claro.
+- El parser de la fuente oficial puede romperse si LOTBA cambia de estructura; en ese caso se informa el error y queda la carga manual.
+- No se ejecutó deploy real ni prueba end-to-end contra Netlify/GitHub en este entorno.
+
+## Scripts
+- `scripts/update-results.mjs` → usado por el workflow de Actions.

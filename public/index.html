@@ -6,4 +6,50 @@
 <section class="panel results"><div class="section-head"><div><div class="eyebrow">PRIMARY OUTPUT</div><h3>Seis cuaternos con diversidad</h3></div><span class="tag">4 DÍGITOS</span></div><div id="numbers" class="number-grid"><div class="empty">Presioná «ANÁLISIS DE HISTORIAL» para comenzar.</div></div><div class="derived"><div><small>TERNOS DERIVADOS (ÚNICOS)</small><div id="ternos">—</div></div><div><small>AMBOS DERIVADOS (ÚNICOS)</small><div id="ambos">—</div></div></div></section>
 <section class="grid2"><div class="panel"><div class="section-head"><div><div class="eyebrow">POSITIONAL ENGINE v2</div><h3>Score Z y candidatos por posición</h3></div></div><div id="positions" class="position-list"><p class="muted">Sin datos.</p></div></div><div class="panel"><div class="section-head"><div><div class="eyebrow">MODEL DIAGNOSTICS</div><h3>Lectura estadística</h3></div></div><div id="diagnostics" class="diagnostics"><p class="muted">El diagnóstico aparecerá al completar el análisis.</p></div></div></section>
 <section class="panel" style="margin-bottom:16px"><div class="section-head"><div><div class="eyebrow">WALK-FORWARD VALIDATION</div><h3>Backtest real vs azar</h3></div><span class="tag">ÚLTIMOS 60 SORTEOS</span></div><div id="backtestBox" class="diagnostics"><p class="muted">Presioná «BACKTEST WALK-FORWARD» después de cargar el historial para comparar el motor contra una selección aleatoria uniforme.</p></div></section>
-<section class="panel"><div class="section-head"><div><div class="eyebrow">DATA INTEGRITY</div><h3>Fuente y validación</h3></div></div><div id="integrity" class="muted">Los datos se consultan desde los extractos oficiales. No se guarda historial propio.</div></section><footer>QUANTUM LAB · HERRAMIENTA EXPERIMENTAL · No predice resultados ni garantiza aciertos. La quiniela es un juego de azar.</footer></main><script src="/app.js"></script></body></html>
+<section class="panel"><div class="section-head"><div><div class="eyebrow">DATA INTEGRITY</div><h3>Fuente y validación</h3></div></div><div id="integrity" class="muted">Los datos se consultan desde los extractos oficiales. No se guarda historial propio.</div></section>
+<section class="panel" style="margin-bottom:16px">
+  <div class="section-head"><div><div class="eyebrow">APRENDIZAJE ADAPTATIVO</div><h3>Estado del motor y predicciones guardadas</h3></div>
+  <span class="tag" id="learnVersion">v2.1</span></div>
+  <div id="learnStatus" class="diagnostics"><p class="muted">Cargá el historial y generá resultados. Las predicciones se pueden guardar con timestamp previo al sorteo.</p></div>
+  <div class="actions" style="margin-top:12px">
+    <button id="savePred" class="secondary">GUARDAR PREDICCIÓN ACTUAL</button>
+    <button id="loadLearn" class="secondary">CARGAR ESTADO APRENDIZAJE</button>
+  </div>
+</section>
+
+<section class="panel" style="margin-bottom:16px">
+  <div class="section-head"><div><div class="eyebrow">CARGA MANUAL</div><h3>Resultado oficial (cabeza + 20 posiciones)</h3></div></div>
+  <div class="filters" style="flex-wrap:wrap;gap:12px">
+    <label>FECHA <input id="manualDate" type="date" style="display:block;margin-top:5px;background:#090d13;border:1px solid var(--line);color:var(--white);padding:8px;border-radius:6px"></label>
+    <label>TURNO
+      <select id="manualTurn">
+        <option value="PREVIA">Previa</option>
+        <option value="PRIMERA">Primera</option>
+        <option value="MATUTINA">Matutina</option>
+        <option value="VESPERTINA">Vespertina</option>
+        <option value="NOCTURNA">Nocturna</option>
+      </select>
+    </label>
+  </div>
+  <p class="hint" style="margin:10px 0 6px">Pegá los 20 números de 4 cifras separados por espacio o coma (el primero es la cabeza).</p>
+  <textarea id="manualValues" rows="3" placeholder="1234 5678 9012 ..." style="width:100%;background:#090d13;border:1px solid var(--line);color:var(--white);padding:10px;border-radius:6px;font-family:monospace"></textarea>
+  <div class="actions" style="margin-top:12px">
+    <button id="saveManual" class="primary">GUARDAR RESULTADO MANUAL</button>
+  </div>
+  <div id="manualStatus" class="status" style="margin-top:10px"></div>
+</section>
+
+<section class="panel" style="margin-bottom:16px">
+  <div class="section-head"><div><div class="eyebrow">ADMINISTRACIÓN</div><h3>Reinicio controlado</h3></div>
+  <span class="tag">PROTEGIDO</span></div>
+  <p class="hint">Requiere la clave configurada en Netlify (ADMIN_KEY). Dos acciones separadas con confirmación.</p>
+  <label style="display:block;margin:10px 0">CLAVE ADMIN
+    <input id="adminKey" type="password" autocomplete="off" style="display:block;margin-top:5px;width:100%;max-width:280px;background:#090d13;border:1px solid var(--line);color:var(--white);padding:8px;border-radius:6px">
+  </label>
+  <div class="actions" style="margin-top:12px">
+    <button id="resetLearn" class="secondary">REINICIAR APRENDIZAJE</button>
+    <button id="resetAll" class="primary">BORRADO TOTAL (RESULTADOS + APRENDIZAJE)</button>
+  </div>
+  <div id="adminStatus" class="status" style="margin-top:10px"></div>
+</section>
+<footer>QUANTUM LAB · HERRAMIENTA EXPERIMENTAL · No predice resultados ni garantiza aciertos. La quiniela es un juego de azar.</footer></main><script src="/app.js"></script></body></html>

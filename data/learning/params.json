@@ -1,0 +1,25 @@
+{
+  "version": "2.1.0",
+  "updatedAt": "2026-12-27T00:00:00-03:00",
+  "currentWeights": {
+    "w20": 0.25,
+    "w50": 0.30,
+    "w100": 0.25,
+    "wAll": 0.20
+  },
+  "modeDefault": "soft",
+  "history": [],
+  "performance": {
+    "totalEvaluated": 0,
+    "hits4": 0,
+    "hits3": 0,
+    "hits2": 0,
+    "vsRandomDelta": 0
+  },
+  "lastAdjustment": null,
+  "regressionGuard": {
+    "enabled": true,
+    "window": 20,
+    "threshold": -0.15
+  }
+}

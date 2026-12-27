@@ -507,3 +507,176 @@ $('generate').addEventListener('click', () => {
 $('turn').addEventListener('change', render);
 $('window').addEventListener('change', render);
 $('exclMode').addEventListener('change', render);
+
+// === APRENDIZAJE ADAPTATIVO + PERSISTENCIA GITHUB (v2.1) ===
+
+let currentLearnParams = null;
+let lastGenerated = null;
+
+async function fetchLearnParams() {
+  try {
+    const r = await fetch('/.netlify/functions/data?type=params', { cache: 'no-store' });
+    const j = await r.json();
+    if (j.ok && j.data) {
+      currentLearnParams = j.data;
+      const ver = currentLearnParams.version || '2.1';
+      if ($('learnVersion')) $('learnVersion').textContent = 'v' + ver;
+      const perf = currentLearnParams.performance || {};
+      const w = currentLearnParams.currentWeights || {};
+      if ($('learnStatus')) {
+        $('learnStatus').innerHTML = `
+          <p><b>Pesos actuales:</b> w20=${w.w20} · w50=${w.w50} · w100=${w.w100} · wAll=${w.wAll}</p>
+          <p><b>Evaluaciones:</b> ${perf.totalEvaluated || 0} · Hits 4cif: ${perf.hits4 || 0} · 3cif: ${perf.hits3 || 0} · 2cif: ${perf.hits2 || 0}</p>
+          <p class="muted">Última actualización: ${currentLearnParams.updatedAt || '—'}</p>
+        `;
+      }
+      return currentLearnParams;
+    }
+  } catch (e) {
+    if ($('learnStatus')) $('learnStatus').innerHTML = `<p class="muted">No se pudo cargar params desde GitHub: ${e.message}</p>`;
+  }
+  return null;
+}
+
+async function saveCurrentPrediction() {
+  if (!lastGenerated || !lastGenerated.numbers || lastGenerated.numbers.length !== 6) {
+    setStatus('Generá primero los 6 cuaternos antes de guardar la predicción.');
+    return;
+  }
+  const turn = $('turn').value === 'ALL' ? 'NOCTURNA' : $('turn').value;
+  // Fecha de hoy en Argentina (aprox)
+  const now = new Date();
+  const date = dateISO(now);
+
+  const body = {
+    action: 'save_prediction',
+    payload: {
+      date,
+      turn,
+      numbers: lastGenerated.numbers,
+      params: {
+        mode: lastGenerated.mode || 'soft',
+        weights: (currentLearnParams && currentLearnParams.currentWeights) || { w20: 0.25, w50: 0.30, w100: 0.25, wAll: 0.20 },
+        window: $('window').value,
+        version: 'v2.1-adaptive'
+      }
+    }
+  };
+
+  try {
+    setStatus('Guardando predicción en GitHub…');
+    const r = await fetch('/.netlify/functions/persist', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error || 'Error desconocido');
+    setStatus(`Predicción guardada: ${j.id}`);
+    if ($('learnStatus')) {
+      $('learnStatus').innerHTML += `<p>Predicción <b>${j.id}</b> registrada con timestamp previo.</p>`;
+    }
+  } catch (e) {
+    setStatus(`Error al guardar predicción: ${e.message}`);
+  }
+}
+
+async function saveManualResult() {
+  const date = $('manualDate').value;
+  const turn = $('manualTurn').value;
+  const raw = ($('manualValues').value || '').trim();
+  const statusEl = $('manualStatus');
+
+  if (!date || !turn || !raw) {
+    statusEl.textContent = 'Completá fecha, turno y los 20 números.';
+    return;
+  }
+
+  const parts = raw.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  if (parts.length !== 20) {
+    statusEl.textContent = `Se esperaban 20 números, se encontraron ${parts.length}.`;
+    return;
+  }
+  const values = parts.map(p => String(p).padStart(4, '0'));
+  if (!values.every(v => /^\d{4}$/.test(v))) {
+    statusEl.textContent = 'Todos los valores deben ser de exactamente 4 dígitos.';
+    return;
+  }
+
+  const adminKey = $('adminKey') ? $('adminKey').value : '';
+  const body = {
+    action: 'save_result',
+    adminKey,
+    payload: { date, turn, values, source: 'manual' }
+  };
+
+  try {
+    statusEl.textContent = 'Enviando a GitHub…';
+    const r = await fetch('/.netlify/functions/persist', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error || 'Error');
+    statusEl.textContent = j.overwritten
+      ? `Resultado actualizado (${date} ${turn}).`
+      : `Resultado guardado (${date} ${turn}).`;
+  } catch (e) {
+    statusEl.textContent = `Error: ${e.message}`;
+  }
+}
+
+async function adminAction(action) {
+  const key = $('adminKey').value;
+  const statusEl = $('adminStatus');
+  if (!key) {
+    statusEl.textContent = 'Ingresá la clave de administrador.';
+    return;
+  }
+
+  const confirmMsg = action === 'reset_learning'
+    ? '¿Reiniciar aprendizaje (predicciones, evaluaciones y params)? Se conservan los resultados históricos.'
+    : '¿BORRADO TOTAL de aprendizaje + resultados almacenados? Esta acción es irreversible desde la app.';
+
+  if (!confirm(confirmMsg)) {
+    statusEl.textContent = 'Cancelado.';
+    return;
+  }
+
+  try {
+    statusEl.textContent = 'Procesando…';
+    const r = await fetch('/.netlify/functions/persist', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action, adminKey: key })
+    });
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error || 'Error');
+    statusEl.textContent = j.message || 'OK';
+    fetchLearnParams();
+  } catch (e) {
+    statusEl.textContent = `Error: ${e.message}`;
+  }
+}
+
+// Hook: al renderizar, guardar la última generación para poder persistirla
+const _origRender = render;
+render = function() {
+  _origRender();
+  const draws = getSelected();
+  if (draws.length) {
+    const a = analyze(draws);
+    lastGenerated = a;
+  }
+};
+
+// Listeners nuevos
+if ($('savePred')) $('savePred').addEventListener('click', saveCurrentPrediction);
+if ($('loadLearn')) $('loadLearn').addEventListener('click', fetchLearnParams);
+if ($('saveManual')) $('saveManual').addEventListener('click', saveManualResult);
+if ($('resetLearn')) $('resetLearn').addEventListener('click', () => adminAction('reset_learning'));
+if ($('resetAll')) $('resetAll').addEventListener('click', () => adminAction('reset_all'));
+
+// Carga inicial de estado de aprendizaje (no bloqueante)
+fetchLearnParams().catch(() => {});
